@@ -1,0 +1,204 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Create project files
+        run: |
+          mkdir -p project
+          cat > project/settings.gradle.kts <<'SABORYN_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Saboryn"
+          include(":app")
+          SABORYN_EOF
+          cat > project/build.gradle.kts <<'SABORYN_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          SABORYN_EOF
+          cat > project/gradle.properties <<'SABORYN_EOF'
+          android.useAndroidX=true
+          SABORYN_EOF
+          mkdir -p project/app
+          cat > project/app/build.gradle.kts <<'SABORYN_EOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.saboryn.assistant"
+              compileSdk = 34
+              defaultConfig { applicationId = "com.saboryn.assistant"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "0.1" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies { implementation("androidx.appcompat:appcompat:1.6.1") }
+          SABORYN_EOF
+          mkdir -p project/app/src/main
+          cat > project/app/src/main/AndroidManifest.xml <<'SABORYN_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+              <queries>
+                  <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+                  <intent><action android:name="android.speech.RecognitionService"/></intent>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+              </queries>
+              <application android:label="Saboryn" android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          SABORYN_EOF
+          mkdir -p project/app/src/main/java/com/saboryn/assistant
+          cat > project/app/src/main/java/com/saboryn/assistant/MainActivity.kt <<'SABORYN_EOF'
+          package com.saboryn.assistant
+
+          import android.Manifest
+          import android.app.SearchManager
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.AlarmClock
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.widget.*
+          import androidx.appcompat.app.AppCompatActivity
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.Locale
+
+          class MainActivity : AppCompatActivity() {
+              private val model = "gemini-2.5-flash"   // change here if Google renames the model
+              private lateinit var status: TextView
+              private lateinit var tts: TextToSpeech
+              private var rec: SpeechRecognizer? = null
+              private val langs = listOf("en-US" to "English", "ha-NG" to "Hausa", "ar-SA" to "Arabic")
+              private var li = 0
+              private var standing = ""
+              private val history = JSONArray()
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val prefs = getSharedPreferences("s", MODE_PRIVATE)
+                  tts = TextToSpeech(this) {}
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 60, 40, 40) }
+                  val key = EditText(this).apply { hint = "Gemini API key"; setText(prefs.getString("key", "")) }
+                  val save = Button(this).apply { text = "Save key"; setOnClickListener { prefs.edit().putString("key", key.text.toString().trim()).apply() } }
+                  val lang = Button(this).apply {
+                      text = "I will speak: English"
+                      setOnClickListener { li = (li + 1) % 3; text = "I will speak: ${langs[li].second}" }
+                  }
+                  val mic = Button(this).apply { text = "TALK TO SABORYN"; textSize = 22f; setOnClickListener { listen() } }
+                  status = TextView(this).apply { textSize = 16f; text = "Ready" }
+                  listOf(key, save, lang, mic, ScrollView(this).apply { addView(status) }).forEach { root.addView(it) }
+                  setContentView(root)
+              }
+
+              private fun listen() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1); return
+                  }
+                  rec?.destroy()
+                  rec = SpeechRecognizer.createSpeechRecognizer(this).also { r ->
+                      r.setRecognitionListener(object : RecognitionListener {
+                          override fun onResults(x: Bundle?) {
+                              x?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.let { ask(it) }
+                          }
+                          override fun onError(e: Int) { status.text = "Did not catch that (error $e)" }
+                          override fun onReadyForSpeech(p: Bundle?) { status.text = "Listening..." }
+                          override fun onBeginningOfSpeech() {}
+                          override fun onRmsChanged(v: Float) {}
+                          override fun onBufferReceived(b: ByteArray?) {}
+                          override fun onEndOfSpeech() {}
+                          override fun onPartialResults(p: Bundle?) {}
+                          override fun onEvent(t: Int, p: Bundle?) {}
+                      })
+                      r.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                          putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                          putExtra(RecognizerIntent.EXTRA_LANGUAGE, langs[li].first)
+                      })
+                  }
+              }
+
+              private fun ask(text: String) {
+                  status.text = "You: $text\n..."
+                  val key = getSharedPreferences("s", MODE_PRIVATE).getString("key", "") ?: ""
+                  history.put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", text))))
+                  Thread {
+                      try {
+                          val sys = "You are Saboryn, the personal voice assistant of Hussaini on his Android phone. " +
+                              "Reply ONLY with JSON: {\"reply\":string,\"lang\":\"en\"|\"ha\"|\"ar\",\"standing\":\"en\"|\"ha\"|\"ar\"|\"\"," +
+                              "\"action\":{\"type\":\"alarm\"|\"search\"|\"open_app\"|\"call\"|\"none\",\"hour\":0-23,\"minute\":0-59,\"label\":string,\"query\":string,\"app\":string,\"number\":string}}. " +
+                              "Reply in the language the user spoke (Hausa, Arabic or English). If the user asks for a language, use it once. " +
+                              "If the user says 'from now on' speak a language, set standing to it. Current standing language: '$standing' (empty = follow the user). " +
+                              "Keep replies short and spoken-style. Never claim to have done something you did not put in action."
+                          val body = JSONObject()
+                              .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
+                              .put("contents", history)
+                              .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+                          val c = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key").openConnection() as HttpURLConnection
+                          c.requestMethod = "POST"; c.doOutput = true; c.setRequestProperty("Content-Type", "application/json")
+                          c.outputStream.use { it.write(body.toString().toByteArray()) }
+                          val resp = (if (c.responseCode < 300) c.inputStream else c.errorStream).bufferedReader().readText()
+                          if (c.responseCode >= 300) throw Exception(resp.take(200))
+                          val out = JSONObject(JSONObject(resp).getJSONArray("candidates").getJSONObject(0)
+                              .getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text"))
+                          history.put(JSONObject().put("role", "model").put("parts", JSONArray().put(JSONObject().put("text", out.toString()))))
+                          runOnUiThread { handle(out) }
+                      } catch (e: Exception) { runOnUiThread { status.text = "Error: ${e.message}" } }
+                  }.start()
+              }
+
+              private fun handle(o: JSONObject) {
+                  val reply = o.optString("reply")
+                  standing = o.optString("standing", standing)
+                  status.text = status.text.toString().removeSuffix("\n...") + "\nSaboryn: $reply"
+                  val loc = when (o.optString("lang")) { "ha" -> Locale("ha"); "ar" -> Locale("ar"); else -> Locale.ENGLISH }
+                  val r = tts.setLanguage(loc)
+                  if (r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED) tts.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "r")
+                  else status.text = status.text.toString() + "\n(No voice installed for this language on your phone)"
+                  val a = o.optJSONObject("action") ?: return
+                  try {
+                      when (a.optString("type")) {
+                          "alarm" -> startActivity(Intent(AlarmClock.ACTION_SET_ALARM)
+                              .putExtra(AlarmClock.EXTRA_HOUR, a.optInt("hour")).putExtra(AlarmClock.EXTRA_MINUTES, a.optInt("minute"))
+                              .putExtra(AlarmClock.EXTRA_MESSAGE, a.optString("label")).putExtra(AlarmClock.EXTRA_SKIP_UI, true))
+                          "search" -> startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(a.optString("query")))))
+                          "call" -> startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + a.optString("number"))))
+                          "open_app" -> {
+                              val pm = packageManager
+                              val m = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                                  .firstOrNull { it.loadLabel(pm).toString().contains(a.optString("app"), true) }
+                              m?.let { startActivity(pm.getLaunchIntentForPackage(it.activityInfo.packageName)) }
+                          }
+                      }
+                  } catch (e: Exception) { status.text = status.text.toString() + "\nAction failed: ${e.message}" }
+              }
+          }
+          SABORYN_EOF
+      - name: Build
+        run: cd project && gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: saboryn-apk
+          path: project/app/build/outputs/apk/debug/app-debug.apk
