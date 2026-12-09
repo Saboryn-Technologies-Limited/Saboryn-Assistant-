@@ -88,7 +88,7 @@ jobs:
           import java.util.Locale
 
           class MainActivity : AppCompatActivity() {
-              private val model = "gemini-2.5-flash"   // change here if Google renames the model
+              private val model = "gemini-3.5-flash-lite"
               private lateinit var status: TextView
               private lateinit var tts: TextToSpeech
               private var rec: SpeechRecognizer? = null
@@ -103,14 +103,15 @@ jobs:
                   tts = TextToSpeech(this) {}
                   val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 60, 40, 40) }
                   val key = EditText(this).apply { hint = "Gemini API key"; setText(prefs.getString("key", "")) }
-                  val save = Button(this).apply { text = "Save key"; setOnClickListener { prefs.edit().putString("key", key.text.toString().trim()).apply() } }
+                  val modelBox = EditText(this).apply { hint = "Model name"; setText(prefs.getString("model", model)) }
+                  val save = Button(this).apply { text = "Save key"; setOnClickListener { prefs.edit().putString("key", key.text.toString().trim()).putString("model", modelBox.text.toString().trim()).apply() } }
                   val lang = Button(this).apply {
                       text = "I will speak: English"
                       setOnClickListener { li = (li + 1) % 3; text = "I will speak: ${langs[li].second}" }
                   }
                   val mic = Button(this).apply { text = "TALK TO SABORYN"; textSize = 22f; setOnClickListener { listen() } }
                   status = TextView(this).apply { textSize = 16f; text = "Ready" }
-                  listOf(key, save, lang, mic, ScrollView(this).apply { addView(status) }).forEach { root.addView(it) }
+                  listOf(key, modelBox, save, lang, mic, ScrollView(this).apply { addView(status) }).forEach { root.addView(it) }
                   setContentView(root)
               }
 
@@ -143,6 +144,7 @@ jobs:
               private fun ask(text: String) {
                   status.text = "You: $text\n..."
                   val key = getSharedPreferences("s", MODE_PRIVATE).getString("key", "") ?: ""
+                  val mdl = getSharedPreferences("s", MODE_PRIVATE).getString("model", model) ?: model
                   history.put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", text))))
                   Thread {
                       try {
@@ -156,7 +158,7 @@ jobs:
                               .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
                               .put("contents", history)
                               .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
-                          val c = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key").openConnection() as HttpURLConnection
+                          val c = URL("https://generativelanguage.googleapis.com/v1beta/models/$mdl:generateContent?key=$key").openConnection() as HttpURLConnection
                           c.requestMethod = "POST"; c.doOutput = true; c.setRequestProperty("Content-Type", "application/json")
                           c.outputStream.use { it.write(body.toString().toByteArray()) }
                           val resp = (if (c.responseCode < 300) c.inputStream else c.errorStream).bufferedReader().readText()
